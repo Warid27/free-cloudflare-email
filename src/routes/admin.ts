@@ -57,6 +57,9 @@ adminRoutes.post('/users/:userId/unban', requireAdmin, async (c) => {
 // Delete a user (cascade: emails → sent_emails → permissions → addresses → user)
 adminRoutes.delete('/users/:userId', requireAdmin, async (c) => {
   const userId = c.req.param('userId');
+  if (!userId) {
+    return c.json(errorResponse('Missing userId', 400), 400);
+  }
 
   try {
     await deleteUser(c.env.DB, userId);

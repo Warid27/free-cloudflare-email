@@ -85,6 +85,9 @@ emailRoutes.get('/', requireAuth, async (c) => {
 emailRoutes.get('/address/:addressId', requireAuth, async (c) => {
   const user = c.get('user');
   const addressId = c.req.param('addressId');
+  if (!addressId) {
+    return c.json(errorResponse('Missing addressId', 400), 400);
+  }
   const rawLimit = parseInt(c.req.query('limit') || '50');
   const rawOffset = parseInt(c.req.query('offset') || '0');
   const limit = isNaN(rawLimit) ? 50 : Math.min(Math.max(rawLimit, 1), 100);
@@ -123,6 +126,9 @@ emailRoutes.get('/address/:addressId', requireAuth, async (c) => {
 emailRoutes.get('/:emailId', requireAuth, async (c) => {
   const user = c.get('user');
   const emailId = c.req.param('emailId');
+  if (!emailId) {
+    return c.json(errorResponse('Missing emailId', 400), 400);
+  }
 
   try {
     const email = await getEmailById(
@@ -145,6 +151,9 @@ emailRoutes.get('/:emailId', requireAuth, async (c) => {
 emailRoutes.delete('/:emailId', requireAuth, async (c) => {
   const user = c.get('user');
   const emailId = c.req.param('emailId');
+  if (!emailId) {
+    return c.json(errorResponse('Missing emailId', 400), 400);
+  }
 
   try {
     const ownership = await verifyEmailOwnership(c.env.DB, emailId, user.id);
@@ -164,6 +173,9 @@ emailRoutes.delete('/:emailId', requireAuth, async (c) => {
 emailRoutes.post('/address/:addressId/request-send', requireAuth, async (c) => {
   const user = c.get('user');
   const addressId = c.req.param('addressId');
+  if (!addressId) {
+    return c.json(errorResponse('Missing addressId', 400), 400);
+  }
 
   try {
     const address = await verifyAddressOwnership(c.env.DB, addressId, user.id);

@@ -76,6 +76,9 @@ emailAddressRoutes.get('/', requireAuth, async (c) => {
 emailAddressRoutes.delete('/:addressId', requireAuth, async (c) => {
   const user = c.get('user');
   const addressId = c.req.param('addressId');
+  if (!addressId) {
+    return c.json(errorResponse('Missing addressId', 400), 400);
+  }
 
   try {
     const address = await verifyAddressOwnership(c.env.DB, addressId, user.id);
