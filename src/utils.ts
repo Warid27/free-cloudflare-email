@@ -27,9 +27,14 @@ export function getCurrentTimestamp(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-// Calculate expiration timestamp based on TTL days
-export function calculateExpirationTimestamp(ttlDays: number): number {
-  return getCurrentTimestamp() + (ttlDays * 24 * 60 * 60);
+// Calculate expiration timestamp based on TTL days.
+// ttlDays = 0 means keep forever, so the email gets no expiry (NULL).
+// Invalid/negative values fall back to the 30-day default instead of
+// expiring mail immediately.
+export function calculateExpirationTimestamp(ttlDays: number): number | null {
+  if (ttlDays === 0) return null;
+  const days = Number.isFinite(ttlDays) && ttlDays > 0 ? ttlDays : 30;
+  return getCurrentTimestamp() + days * 24 * 60 * 60;
 }
 
 // Validate email format

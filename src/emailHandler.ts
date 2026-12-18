@@ -101,12 +101,17 @@ export async function handleIncomingEmail(context: any): Promise<void> {
   }
 }
 
-// Cleanup expired emails (can be called via cron trigger)
+// Cleanup expired emails (can be called via cron trigger).
+// Retention 0 = keep forever: cleanup is skipped entirely, so mail stored
+// before the setting changed is preserved too.
 export async function cleanupExpiredEmails(env: Env): Promise<number> {
   const db = env.DB;
   const now = getCurrentTimestamp();
 
   try {
+    const ttlDays = parseInt(await getSettingWithDefault(db, 'email_ttl_days', '30'), 10);
+    if (ttlDays === 0) return 0;
+
     const result = await db
       .prepare('DELETE FROM emails WHERE expires_at IS NOT NULL AND expires_at < ?')
       .bind(now)
