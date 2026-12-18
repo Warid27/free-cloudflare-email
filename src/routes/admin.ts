@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { Env, Variables } from '../types';
 import { getCurrentTimestamp, formatUserForResponse, generateUUID, generateRandomEmailPrefix, isValidEmailPrefix } from '../utils';
-import { ADMIN_INBOX_QUERY } from '../inboxQuery';
+import { buildAdminInboxQueries, AdminInboxDirection } from '../inboxQuery';
 import { sanitizeHtml } from '../sanitizer';
 import { requireAdmin } from '../middleware';
 import { errorResponse, successResponse } from '../helpers';
@@ -79,9 +79,10 @@ adminRoutes.get('/emails', requireAdmin, async (c) => {
 
   try {
     const emails = await c.env.DB.prepare(
-      `SELECT e.id, e.from_address, e.to_address, e.subject, e.received_at, ea.user_id
+      `SELECT e.id, e.from_address, e.to_address, e.subject, e.received_at, ea.user_id,
+              (ea.id IS NULL) AS is_orphan
        FROM emails e
-       INNER JOIN email_addresses ea ON e.address_id = ea.id
+       LEFT JOIN email_addresses ea ON e.address_id = ea.id
        ORDER BY e.received_at DESC
        LIMIT ? OFFSET ?`
     ).bind(limit, offset).all();
@@ -89,6 +90,43 @@ adminRoutes.get('/emails', requireAdmin, async (c) => {
     return c.json(successResponse({ emails: emails.results }));
   } catch (error) {
     return c.json(errorResponse('Failed to fetch emails', 500));
+  }
+});
+
+// Get a specific received email by ID (admin view). LEFT JOIN so orphaned
+// mail (address row deleted) stays readable from the admin archive.
+adminRoutes.get('/emails/:emailId', requireAdmin, async (c) => {
+  const emailId = c.req.param('emailId');
+
+  try {
+    const email = await c.env.DB.prepare(
+      `SELECT e.*, ea.user_id, (ea.id IS NULL) AS is_orphan
+       FROM emails e
+       LEFT JOIN email_addresses ea ON e.address_id = ea.id
+       WHERE e.id = ?`
+    ).bind(emailId).first<Record<string, unknown>>();
+
+    if (!email) {
+      return c.json(errorResponse('Email not found', 404));
+    }
+
+    const sanitized = {
+      id: email.id,
+      from_address: email.from_address,
+      to_address: email.to_address,
+      subject: email.subject,
+      text_body: email.body_text,
+      html_body: sanitizeHtml(email.body_html as string | null),
+      received_at: email.received_at,
+      expires_at: email.expires_at,
+      is_read: email.is_read || 0,
+      user_id: email.user_id ?? null,
+      is_orphan: email.is_orphan,
+    };
+
+    return c.json(successResponse({ email: sanitized }));
+  } catch (error) {
+    return c.json(errorResponse('Failed to fetch email', 500));
   }
 });
 
@@ -172,21 +210,36 @@ adminRoutes.get('/settings/ttl', requireAdmin, async (c) => {
   }
 });
 
-// Update email TTL setting
+// Update email TTL setting. 0 means keep forever: new mail gets no expiry,
+// the cleanup cron skips deletion, and existing mail has its expiry cleared
+// so switching to 0 also rescues mail that was about to expire.
 adminRoutes.put('/settings/ttl', requireAdmin, async (c) => {
-  const body = await c.req.json();
-  const { ttl_days } = body;
+  const body = await c.req.json().catch(() => ({}));
+  const raw = body?.ttl_days;
+  const ttlDays =
+    typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '')
+      ? Number(raw)
+      : NaN;
 
-  if (!ttl_days || isNaN(parseInt(ttl_days))) {
-    return c.json(errorResponse('Invalid TTL value', 400));
+  if (!Number.isInteger(ttlDays) || ttlDays < 0 || ttlDays > 3650) {
+    return c.json(
+      errorResponse('Invalid TTL value: use 0 (keep forever) or 1-3650 days', 400),
+      400
+    );
   }
 
   try {
     const now = getCurrentTimestamp();
-    await updateSetting(c.env.DB, 'email_ttl_days', ttl_days.toString(), now);
+    await updateSetting(c.env.DB, 'email_ttl_days', String(ttlDays), now);
     invalidateCache('email_ttl_days');
 
-    return c.json(successResponse({ ttl_days: ttl_days }));
+    if (ttlDays === 0) {
+      await c.env.DB.prepare(
+        'UPDATE emails SET expires_at = NULL WHERE expires_at IS NOT NULL'
+      ).run();
+    }
+
+    return c.json(successResponse({ ttl_days: ttlDays }));
   } catch (error) {
     return c.json(errorResponse('Failed to update TTL setting', 500));
   }
@@ -282,9 +335,10 @@ adminRoutes.get('/sent-emails', requireAdmin, async (c) => {
 
   try {
     const emails = await c.env.DB.prepare(
-      `SELECT se.id, se.from_address, se.to_address, se.subject, se.sent_at, ea.user_id
+      `SELECT se.id, se.from_address, se.to_address, se.subject, se.sent_at, ea.user_id,
+              (ea.id IS NULL) AS is_orphan
        FROM sent_emails se
-       INNER JOIN email_addresses ea ON se.address_id = ea.id
+       LEFT JOIN email_addresses ea ON se.address_id = ea.id
        ORDER BY se.sent_at DESC
        LIMIT ? OFFSET ?`
     ).bind(limit, offset).all();
@@ -301,9 +355,9 @@ adminRoutes.get('/sent-emails/:emailId', requireAdmin, async (c) => {
 
   try {
     const email = await c.env.DB.prepare(
-      `SELECT se.*, ea.user_id
+      `SELECT se.*, ea.user_id, (ea.id IS NULL) AS is_orphan
        FROM sent_emails se
-       INNER JOIN email_addresses ea ON se.address_id = ea.id
+       LEFT JOIN email_addresses ea ON se.address_id = ea.id
        WHERE se.id = ?`
     ).bind(emailId).first();
 
@@ -323,44 +377,95 @@ adminRoutes.get('/sent-emails/:emailId', requireAdmin, async (c) => {
   }
 });
 
-// Get unified inbox (received + sent emails merged by timestamp)
+// Get unified inbox (received + sent emails merged by timestamp).
+// Supports real pagination over the whole archive plus server-side search,
+// direction and date-range filters:
+//   ?limit=50&offset=0&q=text&direction=all|received|sent&from=<unix>&to=<unix>
+// Response includes total so the UI can show "showing X of Y" and load more
+// instead of silently capping the archive at the newest 100 rows.
 adminRoutes.get('/inbox', requireAdmin, async (c) => {
-  const rawLimit = parseInt(c.req.query('limit') || '100');
-  const rawOffset = parseInt(c.req.query('offset') || '0');
-  const limit = isNaN(rawLimit) ? 100 : Math.min(Math.max(rawLimit, 1), 100);
+  const rawLimit = parseInt(c.req.query('limit') || '50', 10);
+  const rawOffset = parseInt(c.req.query('offset') || '0', 10);
+  const limit = isNaN(rawLimit) ? 50 : Math.min(Math.max(rawLimit, 1), 100);
   const offset = isNaN(rawOffset) ? 0 : Math.max(rawOffset, 0);
+
+  const q = (c.req.query('q') || '').trim().slice(0, 200) || undefined;
+  const rawDirection = c.req.query('direction') || 'all';
+  if (!['all', 'received', 'sent'].includes(rawDirection)) {
+    return c.json(errorResponse('Invalid direction: use all, received or sent', 400), 400);
+  }
+  const direction = rawDirection as AdminInboxDirection;
+
+  const parseTimestamp = (value: string | undefined): number | undefined | null => {
+    if (value === undefined || value === '') return undefined;
+    const parsed = Number(value);
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+  };
+  const from = parseTimestamp(c.req.query('from'));
+  const to = parseTimestamp(c.req.query('to'));
+  if (from === null || to === null || (from !== undefined && to !== undefined && from > to)) {
+    return c.json(errorResponse('Invalid date range: from/to must be unix seconds with from <= to', 400), 400);
+  }
 
   try {
     // Plain compound SELECT (see inboxQuery.ts): parenthesizing each SELECT
     // is a syntax error in SQLite/D1 and made this endpoint always fail.
-    const all = await c.env.DB.prepare(ADMIN_INBOX_QUERY).bind(limit, offset).all();
+    const { query, countQuery, params } = buildAdminInboxQueries({ q, direction, from, to });
+    const [page, count] = await Promise.all([
+      c.env.DB.prepare(query).bind(...params, limit, offset).all(),
+      c.env.DB.prepare(countQuery).bind(...params).first<{ total: number }>(),
+    ]);
+    const total = count?.total ?? 0;
+    const emails = page.results || [];
 
-    return c.json(successResponse({ emails: all.results || [] }));
+    return c.json(successResponse({
+      emails,
+      total,
+      pagination: {
+        limit,
+        offset,
+        total,
+        has_more: offset + emails.length < total,
+      },
+    }));
   } catch (error) {
     console.error('Failed to fetch inbox:', error);
     return c.json(errorResponse('Failed to fetch inbox', 500));
   }
 });
 
-// Inbox health: makes "emails stored but not visible" diagnosable at a glance.
-// orphan_emails counts stored emails whose address row is gone (they can never
-// appear in the inbox JOIN); last_received_at shows whether mail is arriving.
+// Inbox health: makes "emails stored but not visible" and silent archive
+// loss diagnosable at a glance. orphan_emails counts stored mail whose
+// address row is gone (still visible in the inbox via LEFT JOIN, but worth
+// flagging); ttl_days surfaces the retention policy next to the mail count
+// so a shrinking archive is explainable instead of mysterious.
 adminRoutes.get('/health', requireAdmin, async (c) => {
   try {
     const domain = await getSettingWithDefault(c.env.DB, 'domain', 'your-domain.com');
+    const ttlDays = parseInt(await getSettingWithDefault(c.env.DB, 'email_ttl_days', '30'), 10);
     const counts = await c.env.DB.prepare(
       `SELECT
          (SELECT COUNT(*) FROM email_addresses) AS addresses,
          (SELECT COUNT(*) FROM emails) AS emails,
-         (SELECT COUNT(*) FROM emails e LEFT JOIN email_addresses ea ON e.address_id = ea.id WHERE ea.id IS NULL) AS orphan_emails,
+         (SELECT COUNT(*) FROM sent_emails) AS sent_emails,
+         (SELECT COUNT(*) FROM emails e LEFT JOIN email_addresses ea ON e.address_id = ea.id WHERE ea.id IS NULL)
+           + (SELECT COUNT(*) FROM sent_emails se LEFT JOIN email_addresses ea ON se.address_id = ea.id WHERE ea.id IS NULL) AS orphan_emails,
          (SELECT MAX(received_at) FROM emails) AS last_received_at`
-    ).first<{ addresses: number; emails: number; orphan_emails: number; last_received_at: number | null }>();
+    ).first<{
+      addresses: number;
+      emails: number;
+      sent_emails: number;
+      orphan_emails: number;
+      last_received_at: number | null;
+    }>();
 
     return c.json(successResponse({
       domain,
       addresses: counts?.addresses ?? 0,
       emails: counts?.emails ?? 0,
+      sent_emails: counts?.sent_emails ?? 0,
       orphan_emails: counts?.orphan_emails ?? 0,
+      ttl_days: isNaN(ttlDays) ? 30 : ttlDays,
       last_received_at: counts?.last_received_at ?? null,
     }));
   } catch (error) {

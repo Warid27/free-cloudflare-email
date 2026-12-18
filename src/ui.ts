@@ -1594,6 +1594,18 @@ function getAdminPage() {
         }
         .admin-badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
         .inbox-search { max-width: 360px; }
+        .inbox-toolbar { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
+        .inbox-toolbar select { width: auto; padding: .5rem .7rem; font-size: .875rem; }
+        .inbox-footer {
+            display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+            padding: .9rem 1.5rem; border-top: 1px solid var(--border);
+            color: var(--text-2); font-size: .875rem; flex-wrap: wrap;
+        }
+        .retention-warning {
+            display: none; margin-top: .8rem; padding: .75rem .9rem; border-radius: var(--radius);
+            background: var(--warning-soft); color: var(--warning); font-size: .85rem; line-height: 1.55;
+        }
+        .retention-warning.show { display: block; }
         @media (max-width: 640px) {
             .stats-grid { grid-template-columns: 1fr 1fr; }
             .bulk-form { flex-direction: column; align-items: stretch; }
@@ -1696,9 +1708,14 @@ function getAdminPage() {
                 <div class="card">
                     <div class="card-title">
                         <span>Unified inbox</span>
-                        <span style="display:flex;gap:.6rem;align-items:center;flex-wrap:wrap">
-                            <input type="search" id="admin-search" class="inbox-search" placeholder="Search from, to, or subject" oninput="renderInbox()" aria-label="Search inbox" style="width:240px">
-                            <button class="btn btn-secondary btn-sm" id="inbox-refresh" onclick="loadInbox()">
+                        <span class="inbox-toolbar">
+                            <input type="search" id="admin-search" class="inbox-search" placeholder="Search all mail: from, to, or subject" oninput="queueInboxSearch()" aria-label="Search inbox" style="width:260px">
+                            <select id="admin-direction" onchange="loadInbox(true)" aria-label="Filter by direction">
+                                <option value="all">All mail</option>
+                                <option value="received">Received</option>
+                                <option value="sent">Sent</option>
+                            </select>
+                            <button class="btn btn-secondary btn-sm" id="inbox-refresh" onclick="loadInbox(true)">
                                 <svg fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
                                 Refresh
                             </button>
@@ -1711,6 +1728,10 @@ function getAdminPage() {
                         </table>
                     </div>
                     <div id="inbox-empty"></div>
+                    <div class="inbox-footer" id="inbox-footer" style="display:none">
+                        <span id="inbox-count"></span>
+                        <button class="btn btn-secondary btn-sm" id="inbox-load-more" onclick="loadMoreInbox()">Load more</button>
+                    </div>
                 </div>
             </section>
 
@@ -1807,10 +1828,11 @@ function getAdminPage() {
                             <div class="form-group" style="margin-bottom:0">
                                 <label class="form-label" for="setting-ttl">Delete emails after (days)</label>
                                 <div class="setting-row">
-                                    <input type="number" id="setting-ttl" placeholder="30" min="1">
+                                    <input type="number" id="setting-ttl" placeholder="30" min="0" max="3650" step="1" oninput="updateTtlWarning()">
                                     <button onclick="saveTTL()" class="btn btn-primary">Save</button>
                                 </div>
-                                <p class="field-hint">A daily cleanup removes mail older than this.</p>
+                                <p class="field-hint"><strong>0 = keep forever.</strong> With any other value, a daily cleanup permanently deletes received mail older than that many days — including mail already in the archive once it passes the limit.</p>
+                                <div class="retention-warning" id="ttl-warning" role="alert"></div>
                             </div>
                         </div>
                     </div>
@@ -1846,6 +1868,11 @@ function getAdminPage() {
         if (!token) window.location.href = '/login';
 
         let inboxEmails = [];
+        let inboxTotal = 0;
+        let inboxLoading = false;
+        let inboxSearchTimer = null;
+        let inboxRequestSeq = 0;
+        const INBOX_PAGE_SIZE = 50;
         let lastBulkGenerated = [];
 
         const PAGE_META = {
@@ -1878,7 +1905,7 @@ function getAdminPage() {
             toggleSidebar(false);
             if (sectionId === 'overview') { loadStats(); loadHealth(); }
             if (sectionId === 'users') loadUsers();
-            if (sectionId === 'inbox') loadInbox();
+            if (sectionId === 'inbox') loadInbox(true);
             if (sectionId === 'permissions') loadPermissions();
             if (sectionId === 'settings') loadSettings();
         }
@@ -1911,9 +1938,17 @@ function getAdminPage() {
                     ? 'Last email received ' + formatDateTime(data.last_received_at) + '.'
                     : 'No email received yet.';
                 const orphan = data.orphan_emails
-                    ? '<span class="badge badge-warning">' + data.orphan_emails + ' orphaned</span>'
+                    ? '<span class="badge badge-warning">' + data.orphan_emails + ' orphaned (address deleted, still in archive)</span>'
                     : '<span class="badge badge-success">Inbox healthy</span>';
-                strip.innerHTML = orphan +
+                const stored = (data.emails || 0) + (data.sent_emails || 0);
+                const retention = data.ttl_days === 0
+                    ? '<span class="badge badge-success">Retention: keep forever</span>'
+                    : data.ttl_days <= 7
+                        ? '<span class="badge badge-warning">Retention: deletes mail after ' + data.ttl_days + ' days</span>'
+                        : '<span class="badge badge-neutral">Retention: ' + data.ttl_days + ' days</span>';
+                strip.innerHTML = orphan + retention +
+                    '<span><strong>' + stored + '</strong> emails in archive (' +
+                    (data.emails || 0) + ' received, ' + (data.sent_emails || 0) + ' sent)</span>' +
                     '<span>Domain <strong class="mono">' + escapeHtml(data.domain) + '</strong></span>' +
                     '<span>' + escapeHtml(last) + '</span>';
             } catch (e) {
@@ -1959,62 +1994,121 @@ function getAdminPage() {
             }
         }
 
-        async function loadInbox() {
+        function queueInboxSearch() {
+            // Server-side search over the whole archive, debounced.
+            clearTimeout(inboxSearchTimer);
+            inboxSearchTimer = setTimeout(() => loadInbox(true), 300);
+        }
+
+        function loadMoreInbox() {
+            if (!inboxLoading && inboxEmails.length < inboxTotal) loadInbox(false);
+        }
+
+        async function loadInbox(reset) {
             const tbody = document.querySelector('#inbox-table tbody');
             const empty = document.getElementById('inbox-empty');
             const btn = document.getElementById('inbox-refresh');
+            const moreBtn = document.getElementById('inbox-load-more');
+            const seq = ++inboxRequestSeq;
+            inboxLoading = true;
             btn.disabled = true;
-            if (!inboxEmails.length) tbody.innerHTML = '<tr><td colspan="6">' + skeletonRows(4) + '</td></tr>';
+            moreBtn.disabled = true;
+            moreBtn.textContent = reset ? 'Load more' : 'Loading...';
+            if (reset && !inboxEmails.length) {
+                tbody.innerHTML = '<tr><td colspan="6">' + skeletonRows(4) + '</td></tr>';
+            }
             empty.innerHTML = '';
             try {
-                const res = await fetch(API_BASE + '/admin/inbox?limit=100', { headers: authHeaders() });
+                const params = new URLSearchParams({
+                    limit: String(INBOX_PAGE_SIZE),
+                    offset: String(reset ? 0 : inboxEmails.length),
+                    direction: document.getElementById('admin-direction').value || 'all'
+                });
+                const query = document.getElementById('admin-search').value.trim();
+                if (query) params.set('q', query);
+                const res = await fetch(API_BASE + '/admin/inbox?' + params.toString(),
+                    { headers: authHeaders() });
                 const data = await res.json().catch(() => ({}));
+                if (seq !== inboxRequestSeq) return; // a newer request won
                 if (!res.ok) {
                     // Surface API failures instead of masking them as an empty inbox.
-                    inboxEmails = [];
-                    tbody.innerHTML = '';
-                    empty.innerHTML = emptyStateHtml('Inbox failed to load (' + res.status + ')',
-                        'The inbox API returned an error. Check the Worker logs, then refresh.');
+                    if (reset) {
+                        inboxEmails = [];
+                        inboxTotal = 0;
+                        tbody.innerHTML = '';
+                        empty.innerHTML = emptyStateHtml('Inbox failed to load (' + res.status + ')',
+                            'The inbox API returned an error. Check the Worker logs, then refresh.');
+                    } else {
+                        toast('Could not load more mail (' + res.status + ')', 'error');
+                    }
                     console.error('Inbox load failed:', res.status, data);
                     return;
                 }
-                inboxEmails = data.emails || [];
+                const page = data.emails || [];
+                inboxEmails = reset ? page : inboxEmails.concat(page);
+                inboxTotal = typeof data.total === 'number' ? data.total : inboxEmails.length;
                 renderInbox();
             } catch (e) {
+                if (seq !== inboxRequestSeq) return;
                 console.error(e);
-                tbody.innerHTML = '';
-                empty.innerHTML = emptyStateHtml('Could not load the inbox', 'Check your connection and refresh.');
+                if (reset) {
+                    tbody.innerHTML = '';
+                    empty.innerHTML = emptyStateHtml('Could not load the inbox', 'Check your connection and refresh.');
+                } else {
+                    toast('Could not load more mail', 'error');
+                }
             } finally {
-                btn.disabled = false;
+                if (seq === inboxRequestSeq) {
+                    inboxLoading = false;
+                    btn.disabled = false;
+                    moreBtn.disabled = false;
+                    moreBtn.textContent = 'Load more';
+                    updateInboxFooter();
+                }
             }
+        }
+
+        function updateInboxFooter() {
+            const footer = document.getElementById('inbox-footer');
+            const count = document.getElementById('inbox-count');
+            const moreBtn = document.getElementById('inbox-load-more');
+            if (!inboxTotal) {
+                footer.style.display = 'none';
+                return;
+            }
+            footer.style.display = 'flex';
+            count.textContent = 'Showing ' + inboxEmails.length + ' of ' + inboxTotal +
+                (inboxTotal === 1 ? ' email' : ' emails');
+            moreBtn.style.display = inboxEmails.length < inboxTotal ? '' : 'none';
         }
 
         function renderInbox() {
             const tbody = document.querySelector('#inbox-table tbody');
             const empty = document.getElementById('inbox-empty');
-            const query = (document.getElementById('admin-search').value || '').toLowerCase().trim();
-            const visible = inboxEmails.filter(e => !query ||
-                String(e.from_address || '').toLowerCase().includes(query) ||
-                String(e.to_address || '').toLowerCase().includes(query) ||
-                String(e.subject || '').toLowerCase().includes(query));
+            const query = document.getElementById('admin-search').value.trim();
+            const direction = document.getElementById('admin-direction').value;
 
-            if (!visible.length) {
+            if (!inboxEmails.length) {
                 tbody.innerHTML = '';
-                empty.innerHTML = query
-                    ? emptyStateHtml('No matches', 'No mail matches "' + query + '".')
+                empty.innerHTML = (query || direction !== 'all')
+                    ? emptyStateHtml('No matches', 'No mail in the archive matches the current search/filter.')
                     : emptyStateHtml('No emails yet', 'Received and sent mail across all addresses will appear here.');
+                updateInboxFooter();
                 return;
             }
             empty.innerHTML = '';
-            tbody.innerHTML = visible.map(e => {
+            tbody.innerHTML = inboxEmails.map(e => {
                 const isSent = e.direction === 'sent';
                 const badge = isSent
                     ? '<span class="badge badge-success">Sent</span>'
                     : '<span class="badge badge-info">Received</span>';
                 const viewFn = isSent ? 'viewSentInboxEmail' : 'viewReceivedInboxEmail';
                 const unread = !isSent && e.is_read === 0;
+                const orphan = e.is_orphan
+                    ? ' <span class="badge badge-warning" title="The address this mail belonged to was deleted; the mail itself is kept in the archive">Orphaned</span>'
+                    : '';
                 return '<tr>' +
-                    '<td>' + badge + (unread ? ' <span class="badge badge-warning">Unread</span>' : '') + '</td>' +
+                    '<td>' + badge + (unread ? ' <span class="badge badge-warning">Unread</span>' : '') + orphan + '</td>' +
                     '<td class="addr-cell" title="' + escapeHtml(e.from_address) + '">' + escapeHtml(e.from_address) + '</td>' +
                     '<td class="addr-cell" title="' + escapeHtml(e.to_address) + '">' + escapeHtml(e.to_address) + '</td>' +
                     '<td class="subject-cell" title="' + escapeHtml(e.subject || '') + '">' + escapeHtml(e.subject || '(No subject)') + '</td>' +
@@ -2022,6 +2116,7 @@ function getAdminPage() {
                     '<td><button class="btn btn-secondary btn-sm" onclick="' + viewFn + '(\\'' + e.id + '\\')">View</button></td>' +
                     '</tr>';
             }).join('');
+            updateInboxFooter();
         }
 
         function showAdminEmail(email, label, timestamp, htmlBody, textBody) {
@@ -2041,7 +2136,7 @@ function getAdminPage() {
 
         async function viewReceivedInboxEmail(emailId) {
             try {
-                const res = await fetch(API_BASE + '/emails/' + emailId, { headers: authHeaders() });
+                const res = await fetch(API_BASE + '/admin/emails/' + emailId, { headers: authHeaders() });
                 const data = await res.json();
                 if (!res.ok) throw new Error(data.error || 'Failed to load email');
                 const email = data.email;
@@ -2104,6 +2199,7 @@ function getAdminPage() {
                 const domainData = await domainRes.json();
                 document.getElementById('setting-ttl').value = ttlData.ttl_days;
                 document.getElementById('setting-domain').value = domainData.domain;
+                updateTtlWarning();
             } catch (e) {
                 console.error(e);
                 toast('Could not load settings', 'error');
@@ -2185,16 +2281,49 @@ function getAdminPage() {
             loadStats();
         }
 
+        function updateTtlWarning() {
+            const input = document.getElementById('setting-ttl');
+            const warning = document.getElementById('ttl-warning');
+            if (!input || !warning) return;
+            const val = Number(input.value);
+            if (input.value !== '' && Number.isInteger(val) && val > 0 && val <= 7) {
+                warning.textContent = 'Warning: retention of ' + val + ' day' + (val === 1 ? '' : 's') +
+                    ' permanently deletes received mail older than that, including mail already archived. ' +
+                    'Use 0 to keep mail forever.';
+                warning.classList.add('show');
+            } else if (input.value !== '' && val === 0) {
+                warning.textContent = 'Keep forever: cleanup is disabled and existing mail has its expiry cleared when you save.';
+                warning.classList.add('show');
+            } else {
+                warning.textContent = '';
+                warning.classList.remove('show');
+            }
+        }
+
         async function saveTTL() {
-            const val = document.getElementById('setting-ttl').value;
+            const raw = document.getElementById('setting-ttl').value;
+            const val = Number(raw);
+            if (raw === '' || !Number.isInteger(val) || val < 0 || val > 3650) {
+                toast('Retention must be 0 (keep forever) or 1-3650 days', 'error');
+                return;
+            }
+            if (val > 0 && val <= 7) {
+                const ok = await confirmAction('Delete mail after ' + val + ' days?',
+                    'Received mail older than ' + val + ' days will be permanently deleted by the daily cleanup, including mail already in the archive. Use 0 to keep mail forever.',
+                    'Save retention');
+                if (!ok) return;
+            }
             try {
                 const res = await fetch(API_BASE + '/admin/settings/ttl', {
                     method: 'PUT',
                     headers: authHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({ ttl_days: val })
                 });
-                if (!res.ok) throw new Error('Could not save retention setting');
-                toast('Retention setting saved');
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.error || 'Could not save retention setting');
+                toast(val === 0 ? 'Retention saved: keep forever' : 'Retention setting saved');
+                updateTtlWarning();
+                loadHealth();
             } catch (e) {
                 toast(e.message, 'error');
             }
