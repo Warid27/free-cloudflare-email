@@ -52,19 +52,42 @@ app.get('/health', (c) => {
   return c.json({ status: 'ok', timestamp: Date.now() });
 });
 
-// Email webhook handler (protected by optional WEBHOOK_SECRET)
+// Email webhook handler for manual testing. Disabled unless WEBHOOK_SECRET
+// is set; send the raw RFC 822 message as the request body and pass the
+// envelope via ?from=...&to=... (or X-Email-From / X-Email-To headers).
 app.post('/webhook/email', async (c) => {
-  // If WEBHOOK_SECRET is set, require it via Authorization header
   const env = c.env as Env;
-  if (env.WEBHOOK_SECRET) {
-    const authHeader = c.req.header('Authorization');
-    const providedSecret = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : '';
-    if (providedSecret !== env.WEBHOOK_SECRET) {
-      return c.json({ error: 'Unauthorized' }, 401);
-    }
+  if (!env.WEBHOOK_SECRET) {
+    return c.json({ error: 'Webhook disabled: WEBHOOK_SECRET is not set' }, 503);
   }
+  const authHeader = c.req.header('Authorization');
+  const providedSecret = authHeader?.startsWith('Bearer ') ? authHeader.substring(7) : '';
+  if (providedSecret !== env.WEBHOOK_SECRET) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const from = c.req.query('from') || c.req.header('X-Email-From') || '';
+  const to = c.req.query('to') || c.req.header('X-Email-To') || '';
+  if (!from || !to || !c.req.raw.body) {
+    return c.json({ error: 'Missing from/to or raw email body' }, 400);
+  }
+
+  let rejectReason = '';
+  const message = {
+    from,
+    to,
+    raw: c.req.raw.body,
+    headers: c.req.raw.headers,
+    setReject(reason: string) {
+      rejectReason = reason;
+    },
+  };
+
   try {
-    await handleIncomingEmail(c);
+    await handleIncomingEmail({ env, message });
+    if (rejectReason) {
+      return c.json({ error: rejectReason }, 422);
+    }
     return c.json({ success: true });
   } catch (error) {
     console.error('Email webhook error:', error);
@@ -87,7 +110,10 @@ async function email(message: any, env: Env, ctx: ExecutionContext): Promise<voi
   try {
     await handleIncomingEmail({ env, message });
   } catch (error) {
+    // Rethrow so the failure is visible as an error in Cloudflare logs
+    // instead of looking like a successfully handled message.
     console.error('Email handler error:', error);
+    throw error;
   }
 }
 

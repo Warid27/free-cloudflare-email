@@ -14,7 +14,8 @@
     "db:migrations:apply": "wrangler d1 migrations apply email-system-db",
     "db:migrations:apply:remote": "wrangler d1 migrations apply email-system-db --remote",
     "cf-typegen": "wrangler types",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"tests/*.test.mjs\""
   },
   "keywords": [
     "cloudflare",

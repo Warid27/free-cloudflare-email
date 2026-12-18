@@ -77,7 +77,7 @@ export async function getAddressByString(
   address: string
 ): Promise<{ id: string } | null> {
   const row = await db
-    .prepare('SELECT id FROM email_addresses WHERE address = ?')
+    .prepare('SELECT id FROM email_addresses WHERE address = ? COLLATE NOCASE')
     .bind(address)
     .first<{ id: string }>();
   return row ?? null;
@@ -112,7 +112,7 @@ export async function verifyAddressStringOwnership(
   userId: string
 ): Promise<{ id: string } | null> {
   const row = await db
-    .prepare('SELECT id FROM email_addresses WHERE address = ? AND user_id = ?')
+    .prepare('SELECT id FROM email_addresses WHERE address = ? COLLATE NOCASE AND user_id = ?')
     .bind(addressString, userId)
     .first<{ id: string }>();
   return row ?? null;

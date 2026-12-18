@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS emails (
     raw_email TEXT,
     received_at INTEGER NOT NULL,
     expires_at INTEGER,
+    is_read INTEGER DEFAULT 0,
+    read_at INTEGER,
     FOREIGN KEY (address_id) REFERENCES email_addresses(id) ON DELETE CASCADE
 );
 

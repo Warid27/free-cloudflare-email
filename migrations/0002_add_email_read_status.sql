@@ -3,8 +3,9 @@
 -- is already present in the database. This file now only marks the migration as applied
 -- in wrangler's tracking table so it won't be re-run.
 --
--- If deploying to a BRAND NEW database, run migration 0001 first which includes
--- the complete schema with all columns.
+-- Fresh databases get is_read/read_at directly from migration 0001, so this
+-- file only needs to mark itself applied. Existing databases that already
+-- ran the old 0001 must have the columns added manually (see DEPLOYMENT.md).
 
 -- Mark this migration as applied (no DDL needed - already applied)
 INSERT OR IGNORE INTO migrations (name, applied_at) VALUES 
