@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { Env, Variables } from '../types';
-import { getCurrentTimestamp, formatUserForResponse, generateUUID, generateRandomEmailPrefix } from '../utils';
+import { getCurrentTimestamp, formatUserForResponse, generateUUID, generateRandomEmailPrefix, isValidEmailPrefix } from '../utils';
+import { ADMIN_INBOX_QUERY } from '../inboxQuery';
 import { sanitizeHtml } from '../sanitizer';
 import { requireAdmin } from '../middleware';
 import { errorResponse, successResponse } from '../helpers';
@@ -71,8 +72,10 @@ adminRoutes.delete('/users/:userId', requireAdmin, async (c) => {
 
 // Get all emails (admin view)
 adminRoutes.get('/emails', requireAdmin, async (c) => {
-  const limit = parseInt(c.req.query('limit') || '100');
-  const offset = parseInt(c.req.query('offset') || '0');
+  const rawLimit = parseInt(c.req.query('limit') || '100');
+  const rawOffset = parseInt(c.req.query('offset') || '0');
+  const limit = isNaN(rawLimit) ? 100 : Math.min(Math.max(rawLimit, 1), 100);
+  const offset = isNaN(rawOffset) ? 0 : Math.max(rawOffset, 0);
 
   try {
     const emails = await c.env.DB.prepare(
@@ -94,12 +97,20 @@ adminRoutes.post('/addresses/generate', requireAdmin, async (c) => {
   const body = await c.req.json();
   const { count = 1, prefix } = body;
 
-  if (count < 1 || count > 50) {
+  if (!Number.isInteger(count) || count < 1 || count > 50) {
     return c.json(errorResponse('Count must be between 1 and 50', 400));
   }
 
+  // Normalize the prefix the same way the email handler normalizes the
+  // recipient (lowercase + trim). Without this, an address generated with
+  // uppercase letters would never match incoming mail.
+  const normalizedPrefix = typeof prefix === 'string' ? prefix.trim().toLowerCase() : '';
+  if (normalizedPrefix && !isValidEmailPrefix(normalizedPrefix)) {
+    return c.json(errorResponse('Invalid prefix: use letters, numbers, dots, hyphens or underscores', 400));
+  }
+
   try {
-    const domain = await getSettingWithDefault(c.env.DB, 'domain', 'al-warid.web.id');
+    const domain = (await getSettingWithDefault(c.env.DB, 'domain', 'al-warid.web.id')).trim().toLowerCase();
 
     const now = getCurrentTimestamp();
     const generated: string[] = [];
@@ -107,7 +118,7 @@ adminRoutes.post('/addresses/generate', requireAdmin, async (c) => {
 
     for (let i = 0; i < count; i++) {
       try {
-        const addressPrefix = prefix ? `${prefix}-${i + 1}` : generateRandomEmailPrefix();
+        const addressPrefix = normalizedPrefix ? `${normalizedPrefix}-${i + 1}` : generateRandomEmailPrefix();
         const emailAddress = `${addressPrefix}@${domain}`;
         const addressId = generateUUID();
 
@@ -264,8 +275,10 @@ adminRoutes.post('/permissions/:permissionId/reject', requireAdmin, async (c) =>
 
 // Get all sent emails (admin view)
 adminRoutes.get('/sent-emails', requireAdmin, async (c) => {
-  const limit = parseInt(c.req.query('limit') || '100');
-  const offset = parseInt(c.req.query('offset') || '0');
+  const rawLimit = parseInt(c.req.query('limit') || '100');
+  const rawOffset = parseInt(c.req.query('offset') || '0');
+  const limit = isNaN(rawLimit) ? 100 : Math.min(Math.max(rawLimit, 1), 100);
+  const offset = isNaN(rawOffset) ? 0 : Math.max(rawOffset, 0);
 
   try {
     const emails = await c.env.DB.prepare(
@@ -312,31 +325,47 @@ adminRoutes.get('/sent-emails/:emailId', requireAdmin, async (c) => {
 
 // Get unified inbox (received + sent emails merged by timestamp)
 adminRoutes.get('/inbox', requireAdmin, async (c) => {
-  const limit = parseInt(c.req.query('limit') || '100');
-  const offset = parseInt(c.req.query('offset') || '0');
+  const rawLimit = parseInt(c.req.query('limit') || '100');
+  const rawOffset = parseInt(c.req.query('offset') || '0');
+  const limit = isNaN(rawLimit) ? 100 : Math.min(Math.max(rawLimit, 1), 100);
+  const offset = isNaN(rawOffset) ? 0 : Math.max(rawOffset, 0);
 
   try {
-    // Use UNION to get a properly interleaved timeline with correct pagination
-    const all = await c.env.DB.prepare(
-      `(
-        SELECT e.id, e.from_address, e.to_address, e.subject, e.received_at as timestamp, ea.user_id, 'received' as direction
-        FROM emails e
-        INNER JOIN email_addresses ea ON e.address_id = ea.id
-      )
-      UNION ALL
-      (
-        SELECT se.id, se.from_address, se.to_address, se.subject, se.sent_at as timestamp, ea.user_id, 'sent' as direction
-        FROM sent_emails se
-        INNER JOIN email_addresses ea ON se.address_id = ea.id
-      )
-      ORDER BY timestamp DESC
-      LIMIT ? OFFSET ?`
-    ).bind(limit, offset).all();
+    // Plain compound SELECT (see inboxQuery.ts): parenthesizing each SELECT
+    // is a syntax error in SQLite/D1 and made this endpoint always fail.
+    const all = await c.env.DB.prepare(ADMIN_INBOX_QUERY).bind(limit, offset).all();
 
     return c.json(successResponse({ emails: all.results || [] }));
   } catch (error) {
     console.error('Failed to fetch inbox:', error);
     return c.json(errorResponse('Failed to fetch inbox', 500));
+  }
+});
+
+// Inbox health: makes "emails stored but not visible" diagnosable at a glance.
+// orphan_emails counts stored emails whose address row is gone (they can never
+// appear in the inbox JOIN); last_received_at shows whether mail is arriving.
+adminRoutes.get('/health', requireAdmin, async (c) => {
+  try {
+    const domain = await getSettingWithDefault(c.env.DB, 'domain', 'your-domain.com');
+    const counts = await c.env.DB.prepare(
+      `SELECT
+         (SELECT COUNT(*) FROM email_addresses) AS addresses,
+         (SELECT COUNT(*) FROM emails) AS emails,
+         (SELECT COUNT(*) FROM emails e LEFT JOIN email_addresses ea ON e.address_id = ea.id WHERE ea.id IS NULL) AS orphan_emails,
+         (SELECT MAX(received_at) FROM emails) AS last_received_at`
+    ).first<{ addresses: number; emails: number; orphan_emails: number; last_received_at: number | null }>();
+
+    return c.json(successResponse({
+      domain,
+      addresses: counts?.addresses ?? 0,
+      emails: counts?.emails ?? 0,
+      orphan_emails: counts?.orphan_emails ?? 0,
+      last_received_at: counts?.last_received_at ?? null,
+    }));
+  } catch (error) {
+    console.error('Failed to fetch admin health:', error);
+    return c.json(errorResponse('Failed to fetch health', 500));
   }
 });
 

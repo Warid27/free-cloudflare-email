@@ -2073,6 +2073,12 @@ function getAdminPage() {
                 });
                 const data = await res.json();
                 const tbody = document.querySelector('#inbox-table tbody');
+                if (!res.ok) {
+                    // Surface API failures instead of masking them as an empty inbox
+                    tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted);">Failed to load inbox (' + res.status + '). Check Worker logs.</td></tr>';
+                    console.error('Inbox load failed:', res.status, data);
+                    return;
+                }
                 if (!data.emails || data.emails.length === 0) {
                     tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted);">No emails yet</td></tr>';
                     return;

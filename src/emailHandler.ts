@@ -1,6 +1,6 @@
 import PostalMime from 'postal-mime';
 import { Env } from './types';
-import { generateUUID, getCurrentTimestamp, calculateExpirationTimestamp } from './utils';
+import { generateUUID, getCurrentTimestamp, calculateExpirationTimestamp, truncateRawEmail } from './utils';
 import { getSettingWithDefault } from './settings-cache';
 import { getAddressByString } from './db';
 
@@ -49,7 +49,12 @@ export async function handleIncomingEmail(context: any): Promise<void> {
     const addressRecord = await getAddressByString(db, toAddress);
 
     if (!addressRecord) {
-      console.log(`Email address not found: ${toAddress}`);
+      // Reject instead of silently dropping, so the sender gets a bounce and
+      // the failure is visible in the Cloudflare Email Routing activity log.
+      console.log(`Email address not found, rejecting: ${toAddress}`);
+      if (typeof message.setReject === 'function') {
+        message.setReject(`Address not found: ${toAddress}`);
+      }
       return;
     }
 
@@ -57,29 +62,37 @@ export async function handleIncomingEmail(context: any): Promise<void> {
     const ttlDays = parseInt(await getSettingWithDefault(db, 'email_ttl_days', '30'));
     const expiresAt = calculateExpirationTimestamp(ttlDays);
 
-    // Store the email
+    // Store the email. raw_email is truncated to stay under D1 row limits;
+    // if the insert still fails (e.g. very large HTML body), retry once
+    // without raw_email so the readable content is not lost.
     const emailId = generateUUID();
-    await db
-      .prepare(
-        `INSERT INTO emails (
-          id, address_id, from_address, to_address, subject, 
+    const receivedAt = getCurrentTimestamp();
+    const insertSql = `INSERT INTO emails (
+          id, address_id, from_address, to_address, subject,
           body_text, body_html, headers, raw_email, received_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .bind(
-        emailId,
-        addressRecord.id,
-        fromAddress,
-        toAddress,
-        email.subject || '',
-        email.text || '',
-        email.html || '',
-        JSON.stringify(email.headers),
-        rawBuffer,
-        getCurrentTimestamp(),
-        expiresAt
-      )
-      .run();
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    const baseValues = [
+      emailId,
+      addressRecord.id,
+      fromAddress,
+      toAddress,
+      email.subject || '',
+      email.text || '',
+      email.html || '',
+      JSON.stringify(email.headers),
+    ];
+    try {
+      await db
+        .prepare(insertSql)
+        .bind(...baseValues, truncateRawEmail(rawBuffer), receivedAt, expiresAt)
+        .run();
+    } catch (insertError) {
+      console.error('Email insert failed, retrying without raw_email:', insertError);
+      await db
+        .prepare(insertSql)
+        .bind(...baseValues, null, receivedAt, expiresAt)
+        .run();
+    }
 
     console.log(`Email stored: ${emailId}`);
   } catch (error) {

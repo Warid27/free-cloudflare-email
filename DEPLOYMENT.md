@@ -391,3 +391,32 @@ For deployment issues:
 ---
 
 **Estimated Total Deployment Time: ~20 minutes**
+
+## Troubleshooting: email stored but Admin Inbox is empty
+
+If the Overview counter shows emails > 0 but the Admin Inbox says
+"No emails yet", the mail **did** arrive and is stored — do not re-register
+or resend verification links repeatedly. Check in this order:
+
+1. **Admin health endpoint** (admin token required):
+   `GET /api/admin/health` returns the configured domain, address/email
+   counts, `orphan_emails` (stored mail whose address row is gone, so it can
+   never appear in the inbox), and `last_received_at`.
+2. **Worker logs**: Cloudflare Dashboard → Workers & Pages →
+   `free-cloudflare-email` → Observability/Logs, or `wrangler tail`.
+   Look for `Failed to fetch inbox`, `Email address not found, rejecting`,
+   or insert errors. Unknown recipients are rejected (the sender bounces),
+   and handler errors are rethrown so they show up here instead of looking
+   like successfully handled mail.
+3. **Email Routing activity log**: Dashboard → Email → Email Routing →
+   Activity log. `Handled` = the Worker received it; `Dropped` = routing
+   rule/catch-all problem; no event = it never reached Cloudflare.
+   Verify the catch-all rule is **Enabled**, action **Send to a Worker**,
+   destination **free-cloudflare-email**, and that no more specific rule
+   drops/forwards the address elsewhere.
+4. **DNS**: the domain needs Cloudflare Email Routing MX records
+   (`route1/2/3.mx.cloudflare.net`) and the SPF TXT record. Verify with a
+   public DNS-over-HTTPS lookup, not only a local resolver.
+
+After deploying a fix, mail that was already stored appears in the inbox
+immediately — no resend is needed for it to become visible.
